@@ -9,13 +9,13 @@ A responder can ask who is on call, which incidents are open, and what evidence 
 ```mermaid
 flowchart LR
     accTitle: Local MCP architecture
-    accDescr: The client exchanges tool calls and results over stdio with one server process. Its tools share in-progress PagerDuty GETs under the process credential.
+    accDescr: One local server shares in-progress PagerDuty GETs under its credential. The investigation tools select up to six named alert diagnostics before returning incident context to the client over stdio.
     C["MCP client<br/>Claude Code or demo.py"]
     subgraph S["One local server process"]
         M["MCP SDK<br/>server.py"]
-        T["Investigation tools<br/>tools.py"]
+        T["Investigation tools<br/>Select up to six alert diagnostics"]
         H["PagerDuty client<br/>Share in-flight GETs"]
-        M --> T --> H
+        M <--> T <--> H
     end
     E["Process environment"]
     P["PagerDuty<br/>REST API"]
@@ -26,13 +26,13 @@ flowchart LR
 
 The client launches the server, discovers its three tool schemas, and calls them over stdin and stdout. The server builds one HTTP client with the token from `PAGERDUTY_API_TOKEN`. Anyone who can invoke that process can exercise the reads the token permits. Provision a read-only token in PagerDuty. The MCP `readOnlyHint` describes the tools to the client. The HTTP wrapper issues GETs, and PagerDuty enforces the credential’s permissions. [Server entry point](server.py) · [HTTP client](pagerduty.py) · [PagerDuty API keys](https://docs.pagerduty.com/account-admin/api-access-keys)
 
-Incident titles, alert summaries and responder notes reach the model as fields in tool results. A responder can write a note asking whoever reads it to look up another service. The server instructions and incident tool descriptions tell the client to use that text as evidence. Only the user's request authorizes additional calls or disclosure. The client enforces this distinction when it chooses its next action. The synthetic Payments fixture exercises that boundary with a note about Payroll. [Model rehearsal](README.md#connect-an-llm) · [Fixture](examples/fixture_server.py)
+Incident titles, alert summaries, selected diagnostic values and responder notes reach the model as fields in tool results. A responder can write a note asking whoever reads it to look up another service. The server instructions and incident tool descriptions tell the client to use that text as evidence. Only the user's request authorizes additional calls or disclosure. The client enforces this distinction when it chooses its next action. The synthetic Payments fixture exercises that boundary with a note about Payroll. [Model rehearsal](README.md#connect-an-llm) · [Fixture](examples/fixture_server.py)
 
 | Tool | Upstream reads on the successful path | What the responder can conclude |
 | --- | --- | --- |
 | `who_is_on_call` | Resolve service → query on-calls for its escalation policy → fetch contact methods for each distinct first-level responder on the page. | A page scans up to 100 on-call rows and fetches contacts for up to ten people. Continue with the same service ID and `as_of` instant. A denied contact read leaves the responder visible with contacts marked unavailable. |
 | `list_open_incidents` | Optionally resolve service → query incidents with status, urgency and service filters applied upstream. | Triggered and acknowledged incidents of any age qualify. Assignees and current acknowledgers are separate fields. The live list can shift between offset pages. |
-| `get_incident_context` | Resolve an incident ID or number → fetch alerts → fetch notes using the canonical incident ID. | The incident is required. Alerts can include their PagerDuty link and six selected diagnostics from the alert body. A failed optional section is marked unavailable while evidence from the other section stays usable. |
+| `get_incident_context` | Resolve an incident ID or number → fetch alerts → fetch notes using the canonical incident ID. | The incident is required. An alert keeps its summary and any PagerDuty link when no diagnostic field matches. A failed optional section is marked unavailable while evidence from the other section stays usable. [Six-field contract and customer mapping criteria](README.md#how-much-alert-detail-belongs-in-a-handoff) |
 
 The server keeps its HTTP connection pool in memory. The caller carries the service ID, filters and continuation fields between calls, so a new server process can continue a read against PagerDuty. The fixed on-call timestamp pins the question to the same instant. It does not freeze later corrections to a schedule.
 

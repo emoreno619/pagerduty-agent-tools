@@ -91,11 +91,18 @@ Revisit this choice if a downstream workflow **requires verified name parts**. R
 
 ### How much alert detail belongs in a handoff?
 
-In the synthetic Payments incident, “Gateway upstream timeout” suggests which dependency to investigate. The monitor narrows that down to `processor-connector` in `eu-west-1`, where p95 authorization latency was 4.2 s against a 2.0 s threshold for five minutes. That identifies the first component and region to inspect. Root cause and the number of affected customers remain unknown.
+**Keep six optional diagnostics and a direct alert link.** The tool reads `component`, `region`, `metric`, `observed`, `threshold` and `window` from the integration’s `body.details` using the existing alert-list GET. It accepts short strings and also finite numbers for observed values, thresholds and windows. It omits blank, nested, unsupported or oversized values (over 120 characters). When no fields match, the responder still gets the alert summary and its PagerDuty link when available. [PagerDuty alert list](https://docs.pagerduty.com/developer/api/reference/rest/incidents/list-incident-alerts)
 
-To repeat the handoff, ask the fixture client “Where should the next responder look first for incident 4521? What alert evidence supports that choice, and what is still unknown?” With summaries alone, Fable Extra could suggest the gateway path. With diagnostics it identified the component, region, and threshold breach in one context call.
+Fable Extra proposed returning up to 12 arbitrary scalar fields from two levels of the alert details, truncating strings to 200 characters and labeling the values as integration-supplied and unverified. We compared that design with the six named fields in four fresh Fable Extra sessions. Each received the same handoff prompt for synthetic Payments incident 4521 and made one context call. Only the diagnostic selection and the monitor’s field names varied.
 
-The tool looks for `component`, `region`, `metric`, `observed`, `threshold` and `window` in the integration’s `body.details` and returns the available values in the alert’s `diagnostics` object. It accepts short strings and also numbers for observed values, thresholds and windows. It omits blank, nested, unsupported or oversized values (over 120 characters), so a clipped identifier or measurement cannot change the handoff. Integrations use different keys. If none match, the alert summary is still usable, and the alert’s PagerDuty link opens the full record when available. The projection uses the existing alert-list GET. The sample order reference stays in PagerDuty. [PagerDuty alert list](https://docs.pagerduty.com/developer/api/reference/rest/incidents/list-incident-alerts)
+| Monitor input | Six named fields (shipped) | Fable’s bounded sample (experiment) |
+| --- | --- | --- |
+| Original Payments monitor | Directed the responder to `processor-connector` in `eu-west-1`. P95 authorization latency was 4.2 s against a 2.0 s threshold for five minutes. Root cause remained open. | Gave the same first action and measurement, and also printed the unrelated order reference `synthetic-order-42`. |
+| Identical values under different field names | Returned the alert summary and link. The handoff pointed to the gateway’s upstream path and could identify neither the connector nor the region. | Recovered the connector, region and full measurement from the renamed fields. It printed the order reference again. |
+
+**When to map a customer’s fields.** If a representative customer alert contains evidence that would change the responder’s first action, but the six exact keys miss it, we would add an explicit mapping for that integration. For example, `service_name` can supply `component` when it identifies the monitored component, `cloud_region` can supply `region`, and `trigger_value` can supply `observed` when its units match the threshold. Confirm the meanings, units and which values may be shown to the model with the customer. Test the mapping on a sanitized alert and verify that unrelated identifiers stay out of the handoff. Today the tool reads the six exact keys. [Diagnostic selection](tools.py) · [Alert evidence tests](tests/test_tools.py)
+
+To repeat the shipped handoff, ask the fixture client “Where should the next responder look first for incident 4521? What alert evidence supports that choice, and what is still unknown?”
 
 ## Code and tests
 
@@ -103,6 +110,6 @@ Start with [server.py](server.py) for MCP registration, [tools.py](tools.py) for
 
 ## AI assistance
 
-Eduardo chose when to confirm service names and how to represent inferred names. Codex implemented the tools and tests. Claude Fable reviewed the design and implementation. The scripted and live-account checks use the same MCP entry points as an LLM client.
+Eduardo chose when to confirm service names, how to represent inferred names, and which alert diagnostics may enter the model. Codex implemented the tools and tests. Claude Fable reviewed the design and implementation. The scripted and live-account checks use the same MCP entry points as an LLM client.
 
 In the synthetic incident-text rehearsal, Fable Extra had access to all three tools. Its tool history showed one call to `get_incident_context` for 4521. It summarized the Payments evidence and attributed the Payroll request to the note. Other MCP clients can repeat the rehearsal above to check their own behavior.
