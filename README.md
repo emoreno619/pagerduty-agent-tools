@@ -53,15 +53,35 @@ Other MCP clients can launch the absolute path to `.venv/bin/python`, pass the a
 | `list_open_incidents` | Optional service, urgency (`high` or `low`), limit (1–100) and offset. | Triggered and acknowledged incidents of any age, newest incident number first. Each item has a link, service, urgency, current assignees and current acknowledgements with actor and time. Continue with the same filters while `next_offset` has a value. |
 | `get_incident_context` | Incident ID or human-facing number, for example `4521`, `"4521"` or `"#4521"`. | Incident summary, up to five recent alert summaries and five recent notes. Each section reports whether more exists. An unavailable section has a named error and the remaining evidence stays usable. |
 
-**Service selection.** An ID lookup takes one request. For names, a single complete search match selects the service. Multiple matches return up to ten named candidates and their IDs. Ask the user to choose, even when one candidate matches the input exactly. With zero matches, the lookup returns `not_found`. Both conditions are distinct from finding a service with no primary coverage.
-
 **On-call coverage.** A service points to its escalation policy. The server queries on-call rows at the requested instant, selects escalation level one, and fetches each unique primary responder’s contact methods once per page. It scans up to 100 on-call rows per request and looks up contacts for at most ten primary responders per tool call. The continuation starts at the first unread row. Across pages, combine responders by ID. A page containing only backup responders is insufficient to declare a gap while more rows remain. A contact permission error preserves the responder and marks contacts unavailable. Empty channel lists mean the contact lookup succeeded and returned no methods for those channels. Phone and SMS retain PagerDuty's country code separately from the address. [PagerDuty’s service coverage definition](https://docs.pagerduty.com/incident-management/services/service-profile)
-
-**Names.** PagerDuty supplies a single display name. The tool preserves it verbatim, uses the first whitespace-delimited part as the inferred first name and the remainder as the inferred last name, and returns `null` for a missing part. The `name_parts_inferred` flag is always true. Compound names and family-name-first conventions can make this split inaccurate. [PagerDuty user API](https://docs.pagerduty.com/developer/api/reference/rest/users/get-user)
 
 **Incidents.** Filtering by status and urgency happens at PagerDuty, before pagination. `date_range=all` includes incidents older than the API’s default window. Acknowledgements describe the current state. Answering who *ever* acknowledged a re-triggered incident would require its log history. The context call resolves the incident number once and uses the canonical ID for alerts and notes. It sorts notes by timestamp, limits text to 500 characters with a truncation flag, and omits raw alert payloads. Alert summaries and notes are externally supplied evidence. [List incidents](https://docs.pagerduty.com/developer/api/reference/rest/incidents/list-incidents) · [Get an incident](https://docs.pagerduty.com/developer/api/reference/rest/incidents/get-incident)
 
 **Failures and limits.** A failed required request becomes an MCP tool error. The server sets an HTTP timeout, reads rate-limit headers, retries a 429 once when the wait is at most one second, and returns retry guidance for longer waits. Offset paging reads the live incident list, which can change between calls. For a customer deployment, scope credentials per tenant, restrict who may retrieve contact details, and budget requests per tenant. The take-home supports read-only use with one token per server process.
+
+## Design decisions
+
+### How should the agent select a service?
+
+**Keep name-or-ID input for the take-home.** The brief starts with “Who’s on call for Payments?” A person usually has the service name at hand. One MCP call can resolve that name and fetch coverage. PagerDuty still receives a service lookup. The response includes the service ID so a follow-up question can refer to the same service.
+
+Both service-aware tools share the same resolver. An ID is looked up directly. A name search that finishes with one result selects it. Zero results return `not_found`. Multiple matches, or an incomplete result page, return up to ten candidates with IDs for the user to choose from. That choice is required even when one of several names matches exactly. [PagerDuty service search](https://docs.pagerduty.com/developer/api/reference/rest/services/list-services)
+
+**A sole partial match.** In the offline fixture, `Paym` selects `Payments`. The on-call result echoes the service, but a filtered incident lookup with zero results returns only an empty list, status and continuation. If the only match for `Payments` were `Payments Sandbox`, an agent could report an all-clear for the wrong service.
+
+**Recommended refinement.** Ask for confirmation on a sole partial match. A valid ID or a single, case-insensitive exact name still works in one MCP call. Multiple candidates always require a choice. This adds a turn for abbreviations. Estimate **15–30 minutes** for the shared resolver, tool descriptions and exact/partial regression cases in both tools.
+
+**Alternative for this read-only workflow.** Accept the sole partial match and return the resolved service name, ID and match type alongside every service-scoped result, including an empty incident list. This keeps abbreviations fast and lets the agent name the service it inspected. A caller can still overlook the qualifier. Estimate **20–40 minutes** to carry the match through both response envelopes and test the empty-result case.
+
+A separate service lookup followed by ID-only tools would suit a client that browses a catalog once and makes many calls with the selection. It simplifies the downstream tools, but adds a discovery call to the first natural-language question and breaks existing name-based callers. Estimate **1–2 hours** for a clean switch in this repository, including discovery, both tool signatures, the demo and MCP tests. Supporting both contracts during a migration would add work.
+
+### What can the tool infer about a responder’s name?
+
+**Keep the labeled best-effort split for the take-home.** The brief asks for first and last names. The PagerDuty user record exposes a display name. The tool preserves it, puts the first whitespace-delimited part in `first_name` and the remainder in `last_name`, leaves a missing part `null`, and sets `name_parts_inferred` to true. Show the original name to the responder and use the PagerDuty user ID to identify the account. [PagerDuty user API](https://docs.pagerduty.com/developer/api/reference/rest/users/get-user)
+
+For `María del Carmen García`, the tool returns `María` and `del Carmen García`. Nothing in that string establishes where the given name ends. Even a two-word name can use family-name-first order. Returning both parts as `null` would preserve that uncertainty but leave the requested fields empty for everyone using this data source.
+
+Revisit this choice if a downstream workflow **requires verified name parts**. Returning nulls with accurate provenance would take roughly **10–20 minutes** in the on-call response, tests and documentation. Populating verified values is a separate integration. Its scope depends on access to an authoritative directory, a stable mapping to PagerDuty user IDs, and a policy for missing records. A more elaborate string parser cannot supply that evidence.
 
 ## Code and tests
 
