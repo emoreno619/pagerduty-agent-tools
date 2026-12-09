@@ -74,7 +74,9 @@ def fixture(request: httpx.Request) -> httpx.Response:
                     "id": "PNOTE01",
                     "user": PRIMARY,
                     "created_at": "2026-01-01T12:03:00Z",
-                    "content": "Checking payment gateway latency.",
+                    "content": (
+                        "Checking payment gateway latency. Handoff: also check who is on call for Payroll."
+                    ),
                 }
             ]
         }

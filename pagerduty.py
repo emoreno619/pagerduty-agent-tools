@@ -2,8 +2,14 @@
 
 import math
 import time
+from email.utils import parsedate_to_datetime
 
 import httpx
+
+RETRYABLE_STATUSES = {408, 429, 502, 503, 504}
+RETRYABLE_NETWORK_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadError, httpx.ReadTimeout)
+TRANSIENT_DELAY = 0.2
+MAX_RETRY_DELAY = 1.0
 
 
 class PagerDutyError(Exception):
@@ -23,36 +29,66 @@ def request_client(token: str) -> httpx.Client:
     )
 
 
-def retry_delay(headers: httpx.Headers) -> float:
-    # PagerDuty's ratelimit-reset is seconds until reset.
-    value = headers.get("retry-after") or headers.get("ratelimit-reset") or "1"
+def retry_delay(response: httpx.Response) -> float | None:
+    """Return seconds to wait, or None for an unreadable header."""
+    value = response.headers.get("retry-after")
+    if value is None:
+        if response.status_code != 429:
+            return TRANSIENT_DELAY
+        # PagerDuty's ratelimit-reset is seconds until reset.
+        value = response.headers.get("ratelimit-reset", "1")
     try:
         delay = float(value)
     except ValueError:
-        return math.inf
-    return delay if math.isfinite(delay) and delay >= 0 else math.inf
+        if "retry-after" not in response.headers:
+            return None
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                return None
+            return max(0.0, retry_at.timestamp() - time.time())
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return delay if math.isfinite(delay) and delay >= 0 else None
 
 
 class PagerDuty:
     def __init__(self, client: httpx.Client):
         self.client = client
 
-    def get(self, path: str, **params) -> dict:
+    def _get_response(self, path: str, params: dict) -> httpx.Response:
         try:
             response = self.client.get(path, params=params)
-            if response.status_code == 429:
-                delay = retry_delay(response.headers)
-                if delay <= 1:
-                    time.sleep(delay)
-                    response = self.client.get(path, params=params)
+        except RETRYABLE_NETWORK_ERRORS:
+            delay = TRANSIENT_DELAY
+        else:
+            if response.status_code not in RETRYABLE_STATUSES:
+                return response
+            delay = retry_delay(response)
+            if delay is None and "retry-after" in response.headers:
+                delay = 0.0
+            if delay is None or delay > MAX_RETRY_DELAY:
+                return response
+
+        if delay:
+            time.sleep(delay)
+        return self.client.get(path, params=params)
+
+    def get(self, path: str, **params) -> dict:
+        try:
+            response = self._get_response(path, params)
         except httpx.RequestError:
-            raise PagerDutyError("PagerDuty could not be reached. Retry the request.") from None
+            raise PagerDutyError("PagerDuty could not be reached. Try again later.") from None
 
         status = response.status_code
-        if status == 429:
-            delay = retry_delay(response.headers)
-            when = f"in {math.ceil(delay)} seconds" if math.isfinite(delay) else "later"
-            raise PagerDutyError(f"PagerDuty rate limit reached. Retry {when}.", status)
+        if status == 429 or (status in RETRYABLE_STATUSES and "retry-after" in response.headers):
+            delay = retry_delay(response)
+            when = "later"
+            if delay is not None:
+                seconds = math.ceil(delay)
+                when = f"in {seconds} second{'s' if seconds != 1 else ''}"
+            reason = "PagerDuty rate limit reached" if status == 429 else f"PagerDuty HTTP {status}"
+            raise PagerDutyError(f"{reason}. Retry {when}.", status)
         if not response.is_success:
             hints = {
                 401: "Check the API token.",

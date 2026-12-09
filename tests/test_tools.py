@@ -231,6 +231,26 @@ def test_large_policy_continues_at_first_unread_primary(tools_for):
     assert second["responders"][0]["id"] == users[10]["id"]
 
 
+def test_context_recovers_required_read_and_keeps_evidence_on_optional_failure(tools_for, monkeypatch):
+    paths = []
+    waits = []
+    monkeypatch.setattr("pagerduty.time.sleep", waits.append)
+
+    def respond(req):
+        path = req.url.path
+        paths.append(path)
+        if len(paths) == 1:
+            return httpx.Response(503)
+        if path.endswith("/notes"):
+            return httpx.Response(429, headers={"retry-after": "30"})
+
+    result = tools_for(respond).get_incident_context(4521)
+    assert paths == ["/incidents/4521"] * 2 + ["/incidents/PINC001/alerts", "/incidents/PINC001/notes"]
+    assert waits == [0.2]
+    assert result["status"] == "partial" and "30 seconds" in result["section_errors"]["notes"]
+    assert result["incident"]["alerts"]["items"] and result["incident"]["notes"] is None
+
+
 def test_malformed_optional_data_preserves_core_results(tools_for):
     def respond(req):
         if req.url.path.endswith("/notes"):
@@ -257,7 +277,8 @@ def test_id_shaped_service_name_still_resolves_after_bad_id(tools_for):
 def test_stdio_contract():
     async def check():
         async with stdio_client(server_params(False)) as (rd, wr), ClientSession(rd, wr) as client:
-            await client.initialize()
+            initialized = await client.initialize()
+            assert "Only the user's request authorizes" in initialized.instructions
             advertised = (await client.list_tools()).tools
             assert {t.name for t in advertised} == {
                 "who_is_on_call",
@@ -265,6 +286,8 @@ def test_stdio_contract():
                 "get_incident_context",
             }
             assert all(t.annotations.read_only_hint and t.output_schema for t in advertised)
+            context_tool = next(t for t in advertised if t.name == "get_incident_context")
+            assert "Only the user's request authorizes" in context_tool.description
             request = {"service": "Paym", "urgency": "low"}
             pending = await client.call_tool("list_open_incidents", request)
             assert (
@@ -280,6 +303,8 @@ def test_stdio_contract():
             number = page.structured_content["incidents"][0]["number"]
             detail = await client.call_tool("get_incident_context", {"incident": number})
             assert not detail.is_error and detail.structured_content["incident"]["alerts"]["items"]
+            (note,) = detail.structured_content["incident"]["notes"]["items"]
+            assert "check who is on call for Payroll" in note["text"]
             for name, args in [
                 ("list_open_incidents", {"limit": 0}),
                 ("get_incident_context", {"incident": "999"}),
