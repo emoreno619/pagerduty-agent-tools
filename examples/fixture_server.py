@@ -60,6 +60,19 @@ def fixture(request: httpx.Request) -> httpx.Response:
                 {
                     "id": "PALRT01",
                     "summary": "Gateway upstream timeout",
+                    "html_url": "https://example.invalid/alerts/PALRT01",
+                    "body": {
+                        "type": "alert_body",
+                        "details": {
+                            "component": "processor-connector",
+                            "region": "eu-west-1",
+                            "metric": "authorization latency p95",
+                            "observed": "4.2 s",
+                            "threshold": "2.0 s",
+                            "window": "5 min",
+                            "sample_order_ref": "synthetic-order-42",
+                        },
+                    },
                     "severity": "critical",
                     "status": "triggered",
                     "created_at": "2026-01-01T12:00:00Z",

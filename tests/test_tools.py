@@ -185,6 +185,59 @@ def test_context_keeps_core_on_denial_sorts_notes_by_instant_and_marks_truncatio
     assert notes[0]["text_truncated"] and len(notes[0]["text"]) == 500
 
 
+def test_context_uses_existing_reads_for_alert_evidence(tools_for):
+    paths = []
+
+    def record(req):
+        paths.append(req.url.path)
+
+    result = tools_for(record).get_incident_context(4521)
+    assert paths == ["/incidents/4521", "/incidents/PINC001/alerts", "/incidents/PINC001/notes"]
+    (alert,) = result["incident"]["alerts"]["items"]
+    assert alert["url"] == "https://example.invalid/alerts/PALRT01"
+    assert alert["diagnostics"] == {
+        "component": "processor-connector",
+        "region": "eu-west-1",
+        "metric": "authorization latency p95",
+        "observed": "4.2 s",
+        "threshold": "2.0 s",
+        "window": "5 min",
+    }
+    assert "body" not in alert and "synthetic-order-42" not in str(result)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (None, {}),
+        ({"details": []}, {}),
+        ({"details": {"other_region_name": "eu-west-1"}}, {}),
+        (
+            {
+                "details": {
+                    "component": "x" * 121,
+                    "region": " ",
+                    "metric": {"name": "p95"},
+                    "observed": 0,
+                    "threshold": 2.5,
+                    "window": True,
+                }
+            },
+            {"observed": 0, "threshold": 2.5},
+        ),
+    ],
+)
+def test_optional_alert_diagnostics_preserve_usable_evidence(tools_for, body, expected):
+    def respond(req):
+        if req.url.path.endswith("/alerts"):
+            return ok({"alerts": [{"id": "A1", "summary": "Timeout", "body": body}], "more": False})
+
+    result = tools_for(respond).get_incident_context(4521)
+    (alert,) = result["incident"]["alerts"]["items"]
+    assert result["status"] == "ok" and alert["summary"] == "Timeout"
+    assert alert.get("diagnostics", {}) == expected and alert["url"] is None
+
+
 @pytest.mark.parametrize(("delay", "attempts"), [("0", 2), ("30", 1)])
 def test_rate_limit_wait_is_bounded(tools_for, delay, attempts):
     calls = []
@@ -266,8 +319,20 @@ def test_malformed_optional_data_preserves_core_results(tools_for):
     assert coverage["status"] == "partial" and coverage["responders"][0]["contacts"] is None
 
 
-@pytest.mark.parametrize("value", [{}, "", None, []], ids=["object", "string", "null", "empty-list"])
-def test_contact_collection_distinguishes_unavailable_from_empty(tools_for, value):
+@pytest.mark.parametrize(
+    ("value", "available"),
+    [
+        ({}, False),
+        ("", False),
+        (None, False),
+        ([{"type": ""}], False),
+        ([{"type": None}], False),
+        ([], True),
+        ([{"type": "push_notification_contact_method"}], True),
+    ],
+    ids=["object", "string", "null", "blank-type", "null-type", "empty-list", "push-only"],
+)
+def test_contact_collection_distinguishes_unavailable_from_empty(tools_for, value, available):
     def respond(req):
         if req.url.path.endswith("/contact_methods"):
             return ok({"contact_methods": value})
@@ -275,7 +340,7 @@ def test_contact_collection_distinguishes_unavailable_from_empty(tools_for, valu
     result = tools_for(respond).who_is_on_call("Payments")
     (responder,) = result["responders"]
     assert responder["id"] == PRIMARY["id"] and result["coverage"] == "covered"
-    if value == []:
+    if available:
         assert result["status"] == "ok" and "contacts_error" not in responder
         assert responder["contacts"] == {"email": [], "phone": [], "sms": []}
     else:

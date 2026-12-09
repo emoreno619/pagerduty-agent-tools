@@ -32,7 +32,7 @@ Incident titles, alert summaries and responder notes reach the model as fields i
 | --- | --- | --- |
 | `who_is_on_call` | Resolve service → query on-calls for its escalation policy → fetch contact methods for each distinct first-level responder on the page. | A page scans up to 100 on-call rows and fetches contacts for up to ten people. Continue with the same service ID and `as_of` instant. A denied contact read leaves the responder visible with contacts marked unavailable. |
 | `list_open_incidents` | Optionally resolve service → query incidents with status, urgency and service filters applied upstream. | Triggered and acknowledged incidents of any age qualify. Assignees and current acknowledgers are separate fields. The live list can shift between offset pages. |
-| `get_incident_context` | Resolve an incident ID or number → fetch alerts → fetch notes using the canonical incident ID. | The incident is required. A failed optional section is marked unavailable. The result can still include five recent alerts or notes from the other section. |
+| `get_incident_context` | Resolve an incident ID or number → fetch alerts → fetch notes using the canonical incident ID. | The incident is required. Alerts can include their PagerDuty link and six selected diagnostics from the alert body. A failed optional section is marked unavailable while evidence from the other section stays usable. |
 
 The server keeps its HTTP connection pool in memory. The caller carries the service ID, filters and continuation fields between calls, so a new server process can continue a read against PagerDuty. The fixed on-call timestamp pins the question to the same instant. It does not freeze later corrections to a schedule.
 
