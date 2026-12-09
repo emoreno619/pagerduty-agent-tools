@@ -1,0 +1,207 @@
+import asyncio
+from datetime import datetime
+
+import httpx
+import pytest
+from mcp import ClientSession, stdio_client
+
+from demo import server_params
+from examples.fixture_server import BACKUP, OPEN, PAYMENTS, PAYROLL, PRIMARY, fixture
+from pagerduty import PagerDuty, PagerDutyError
+from tools import Investigation
+
+
+@pytest.fixture
+def tools_for():
+    clients = []
+
+    def build(override):
+        def respond(request):
+            return override(request) or fixture(request)
+
+        client = httpx.Client(base_url="https://example.invalid", transport=httpx.MockTransport(respond))
+        clients.append(client)
+        return Investigation(PagerDuty(client))
+
+    yield build
+    for client in clients:
+        client.close()
+
+
+def ok(data):
+    return httpx.Response(200, json=data)
+
+
+def test_ambiguous_name_requires_a_choice_even_with_an_exact_match(tools_for):
+    def respond(request):
+        assert request.url.path == "/services"
+        return ok({"services": [PAYMENTS, {**PAYROLL, "name": "Payments EU"}], "more": True})
+
+    ops = tools_for(respond)
+    for result in (ops.who_is_on_call("Payments"), ops.list_open_incidents(service="Payments")):
+        assert result["status"] == "ambiguous"
+        assert [s["id"] for s in result["candidates"]] == ["PSERV01", "PSERV02"]
+        assert result["more_matches"]
+
+
+def test_unique_match_must_be_complete_and_missing_is_distinct(tools_for):
+    ops = tools_for(lambda _: ok({"services": [PAYMENTS], "more": True}))
+    assert ops.who_is_on_call("Pay")["status"] == "ambiguous"
+    ops = tools_for(lambda _: None)
+    assert ops.list_open_incidents(service="Absent")["status"] == "not_found"
+    assert ops.who_is_on_call("Payroll")["coverage"] == "no_first_level_coverage"
+
+
+def test_primary_only_deduplicated_with_honest_name_and_contact_fields(tools_for):
+    contact_calls = []
+
+    def respond(req):
+        if req.url.path == "/oncalls":
+            assert req.url.params["escalation_policy_ids[]"] == "PPOL001"
+            assert req.url.params["since"] == req.url.params["until"]
+            primary = {"escalation_level": 1, "user": {**PRIMARY, "summary": "Avery"}}
+            return ok(
+                {"oncalls": [primary, primary, {"escalation_level": 2, "user": BACKUP}], "more": False}
+            )
+        if "contact_methods" in req.url.path:
+            contact_calls.append(req.url.path)
+
+    result = tools_for(respond).who_is_on_call("PSERV01")
+    assert contact_calls == ["/users/PUSER01/contact_methods"]
+    (person,) = result["responders"]
+    assert (person["display_name"], person["first_name"], person["last_name"]) == (
+        "Avery",
+        "Avery",
+        None,
+    )
+    assert person["name_parts_inferred"]
+    assert person["contacts"]["phone"] == [{"label": None, "country_code": 1, "address": "2025550142"}]
+    assert person["contacts"]["sms"][0]["address"] == "2025550143"
+    assert person["contacts"]["email"][0]["address"] == "avery@example.invalid"
+
+
+def test_coverage_pages_share_an_instant_and_failed_contacts_are_unknown(tools_for):
+    instants = []
+
+    def respond(req):
+        if req.url.path == "/oncalls":
+            instants.append(req.url.params["since"])
+            first = req.url.params["offset"] == "0"
+            return ok(
+                {"oncalls": [{"escalation_level": 2 if first else 1, "user": PRIMARY}], "more": first}
+            )
+        if "contact_methods" in req.url.path:
+            return httpx.Response(403)
+
+    ops = tools_for(respond)
+    first = ops.who_is_on_call("PSERV01")
+    assert first["coverage"] == "none_on_this_page" and first["next_offset"] == 1
+    second = ops.who_is_on_call("PSERV01", first["next_offset"], datetime.fromisoformat(first["as_of"]))
+    assert instants[0] == instants[1]
+    assert second["coverage"] == "covered" and second["status"] == "partial"
+    (person,) = second["responders"]
+    assert person["contacts"] is None and "403" in person["contacts_error"]
+
+
+def test_incidents_filter_before_paging_and_keep_acknowledger_distinct(tools_for):
+    def respond(req):
+        if req.url.path != "/incidents":
+            return None
+        q = req.url.params
+        assert q.get_list("statuses[]") == ["triggered", "acknowledged"]
+        assert q["date_range"] == "all" and "since" not in q and "until" not in q
+        assert q["service_ids[]"] == PAYMENTS["id"] and q["urgencies[]"] == "high"
+        assert q["limit"] == "1"
+        if q["offset"] == "0":
+            return ok({"incidents": [OPEN], "more": True})
+        assert q["offset"] == "1"
+        return ok(
+            {"incidents": [{**OPEN, "status": "triggered", "acknowledgements": []}], "more": False}
+        )
+
+    ops = tools_for(respond)
+    page = ops.list_open_incidents("Payments", "high", 1)
+    (match,) = page["incidents"]
+    assert match["assignees"][0]["name"] == "Avery Chen"
+    assert match["acknowledgements"][0]["by"]["name"] == "Robin Hughes"
+    next_page = ops.list_open_incidents("Payments", "high", 1, page["next_offset"])
+    assert next_page["next_offset"] is None and next_page["incidents"][0]["acknowledgements"] == []
+
+
+def test_context_keeps_core_on_denial_sorts_notes_by_instant_and_marks_truncation(tools_for):
+    def respond(req):
+        if req.url.path.endswith("/alerts"):
+            assert (
+                req.url.path == "/incidents/PINC001/alerts"
+                and req.url.params["sort_by"] == "created_at:desc"
+            )
+            return httpx.Response(403)
+        if req.url.path.endswith("/notes"):
+            notes = [
+                {
+                    "id": str(i),
+                    "user": PRIMARY,
+                    "created_at": f"2026-01-01T0{i}:00:00Z",
+                    "content": "x" * 501,
+                }
+                for i in range(6)
+            ]
+            notes.append({**notes[0], "id": "seven", "created_at": "2025-12-31T23:00:00-08:00"})
+            return ok({"notes": notes})
+
+    result = tools_for(respond).get_incident_context("#4521")
+    assert result["status"] == "partial" and "403" in result["section_errors"]["alerts"]
+    incident = result["incident"]
+    assert incident["id"] == "PINC001" and incident["alerts"] is None
+    assert incident["notes"]["more"]
+    notes = incident["notes"]["items"]
+    assert [n["id"] for n in notes] == ["seven", "5", "4", "3", "2"]
+    assert notes[0]["text_truncated"] and len(notes[0]["text"]) == 500
+
+
+@pytest.mark.parametrize(("delay", "attempts"), [("0", 2), ("30", 1)])
+def test_rate_limit_wait_is_bounded(tools_for, delay, attempts):
+    calls = []
+
+    def respond(req):
+        calls.append(req)
+        return httpx.Response(429, headers={"ratelimit-reset": delay})
+
+    with pytest.raises(PagerDutyError, match=f"Retry in {delay} seconds"):
+        tools_for(respond).list_open_incidents()
+    assert len(calls) == attempts
+
+
+def test_unreadable_or_non_progressing_pages_are_tool_failures(tools_for):
+    with pytest.raises(PagerDutyError, match="unreadable"):
+        tools_for(lambda _: httpx.Response(200, text="not json")).list_open_incidents()
+    with pytest.raises(PagerDutyError, match="empty incidents page"):
+        tools_for(lambda _: ok({"incidents": [], "more": True})).list_open_incidents()
+
+
+def test_stdio_contract():
+    async def check():
+        async with stdio_client(server_params(False)) as (rd, wr), ClientSession(rd, wr) as client:
+            await client.initialize()
+            advertised = (await client.list_tools()).tools
+            assert {t.name for t in advertised} == {
+                "who_is_on_call",
+                "list_open_incidents",
+                "get_incident_context",
+            }
+            assert all(t.annotations.read_only_hint and t.output_schema for t in advertised)
+            on_call = await client.call_tool("who_is_on_call", {"service": "Payments"})
+            assert not on_call.is_error and on_call.structured_content["coverage"] == "covered"
+            page = await client.call_tool("list_open_incidents", {"urgency": "high"})
+            assert not page.is_error
+            number = page.structured_content["incidents"][0]["number"]
+            detail = await client.call_tool("get_incident_context", {"incident": str(number)})
+            assert not detail.is_error and detail.structured_content["incident"]["alerts"]["items"]
+            for name, args in [
+                ("list_open_incidents", {"limit": 0}),
+                ("get_incident_context", {"incident": "999"}),
+                ("get_incident_context", {"incident": "../users"}),
+            ]:
+                assert (await client.call_tool(name, args)).is_error
+
+    asyncio.run(check())

@@ -1,0 +1,12 @@
+[project]
+name = "pagerduty-agent-tools"
+version = "0.1.0"
+description = "Read-only PagerDuty investigation tools for MCP clients"
+requires-python = ">=3.11"
+dependencies = ["httpx>=0.28,<0.29", "mcp>=2.1,<3", "pydantic>=2.11,<3"]
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

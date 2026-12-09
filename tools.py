@@ -1,0 +1,224 @@
+"""The three operations exposed to the model."""
+
+import re
+from datetime import UTC, datetime
+from typing import Annotated, Literal
+
+from pydantic import AwareDatetime, Field
+
+from pagerduty import PagerDuty, PagerDutyError, page_end
+
+Service = Annotated[str, Field(min_length=1, max_length=255)]
+Offset = Annotated[int, Field(ge=0, le=10000)]
+PageSize = Annotated[int, Field(ge=1, le=100)]
+Incident = Annotated[str, Field(pattern=r"^#?[A-Za-z0-9]+$", max_length=80)]
+CONTEXT_ITEMS = 5
+
+
+def reference(item: dict) -> dict:
+    return {"id": item["id"], "name": item.get("name") or item.get("summary")}
+
+
+def incident_summary(incident: dict) -> dict:
+    return {
+        "id": incident["id"],
+        "number": incident["incident_number"],
+        "title": incident["title"],
+        "service": reference(incident["service"]),
+        "status": incident["status"],
+        "urgency": incident["urgency"],
+        "created_at": incident["created_at"],
+        "url": incident["html_url"],
+        "assignees": [reference(a["assignee"]) for a in incident["assignments"]],
+        "acknowledgements": [
+            {"at": a["at"], "by": reference(a["acknowledger"])} for a in incident["acknowledgements"]
+        ],
+    }
+
+
+def contacts(methods: list[dict]) -> dict:
+    result = {"email": [], "phone": [], "sms": []}
+    for method in methods:
+        kind = method["type"].removesuffix("_contact_method")
+        if kind not in result:
+            continue
+        entry = {"address": method["address"], "label": method.get("label")}
+        if kind in ("phone", "sms"):
+            entry["country_code"] = method.get("country_code")
+        result[kind].append(entry)
+    return result
+
+
+class Investigation:
+    def __init__(self, api: PagerDuty):
+        self.api = api
+
+    def _service(self, value: str) -> tuple[dict | None, dict | None]:
+        term = value.strip()
+        if not term:
+            raise ValueError("Enter a service name or ID.")
+        if re.fullmatch(r"[A-Z0-9]{7,}", term):
+            try:
+                return self.api.get(f"/services/{term}")["service"], None
+            except PagerDutyError as exc:
+                if exc.status != 404:
+                    raise
+        page = self.api.get("/services", query=term, limit=10)
+        more = page_end(page, "services", 0) is not None
+        matches = page["services"]
+        if len(matches) == 1 and not more:
+            return matches[0], None
+        if not matches:
+            return None, {
+                "status": "not_found",
+                "query": term,
+                "message": "Check the service name or ID.",
+            }
+        return None, {
+            "status": "ambiguous",
+            "query": term,
+            "candidates": [reference(s) for s in matches],
+            "more_matches": more,
+            "message": "Ask the user to choose an ID or narrow the service name.",
+        }
+
+    def who_is_on_call(
+        self, service: Service, offset: Offset = 0, as_of: AwareDatetime | None = None
+    ) -> dict[str, object]:
+        """Find current first-level responders by service name or ID, with email, phone and SMS.
+        For the first page omit as_of. Continue with the returned service ID, as_of and next_offset.
+        Ask the user to choose ambiguous matches. Read every page before declaring a coverage gap.
+        Contact methods may be unavailable even when the responder is known.
+        """
+        if offset and as_of is None:
+            raise ValueError("Pass as_of from the first page when continuing on-call coverage.")
+        selected, choice = self._service(service)
+        if choice:
+            return choice
+        policy = selected["escalation_policy"]["id"]
+        now = (as_of or datetime.now(UTC)).isoformat()
+        page = self.api.get(
+            "/oncalls",
+            **{
+                "escalation_policy_ids[]": policy,
+                "since": now,
+                "until": now,
+                "offset": offset,
+                "limit": 10,
+            },
+        )
+        next_offset = page_end(page, "oncalls", offset)
+        primary = {
+            row["user"]["id"]: row["user"] for row in page["oncalls"] if row["escalation_level"] == 1
+        }
+        people = []
+        for user_id, user in primary.items():
+            display = user.get("name") or user["summary"]
+            parts = display.split(maxsplit=1)
+            person = {
+                "id": user_id,
+                "display_name": display,
+                "first_name": parts[0] if parts else None,
+                "last_name": parts[1] if len(parts) == 2 else None,
+                "name_parts_inferred": True,
+            }
+            try:
+                person["contacts"] = contacts(
+                    self.api.get(f"/users/{user_id}/contact_methods")["contact_methods"]
+                )
+            except PagerDutyError as exc:
+                person.update(contacts=None, contacts_error=str(exc))
+            people.append(person)
+        coverage = "covered" if people else "none_on_this_page"
+        if not people and offset == 0 and next_offset is None:
+            coverage = "no_first_level_coverage"
+        status = "partial" if any("contacts_error" in p for p in people) else "ok"
+        return {
+            "status": status,
+            "service": reference(selected),
+            "as_of": now,
+            "escalation_level": 1,
+            "coverage": coverage,
+            "responders": people,
+            "next_offset": next_offset,
+        }
+
+    def list_open_incidents(
+        self,
+        service: Service | None = None,
+        urgency: Literal["high", "low"] | None = None,
+        limit: PageSize = 25,
+        offset: Offset = 0,
+    ) -> dict[str, object]:
+        """List triggered and acknowledged incidents of any age. Optionally filter by service name/ID and urgency.
+        Continue with next_offset and the same filters. Acknowledgements reflect the current incident state.
+        """
+        params = {
+            "statuses[]": ["triggered", "acknowledged"],
+            "date_range": "all",
+            "sort_by": "incident_number:desc",
+            "limit": limit,
+            "offset": offset,
+        }
+        if service is not None:
+            selected, choice = self._service(service)
+            if choice:
+                return choice
+            params["service_ids[]"] = selected["id"]
+        if urgency is not None:
+            params["urgencies[]"] = urgency
+        page = self.api.get("/incidents", **params)
+        next_offset = page_end(page, "incidents", offset)
+        return {
+            "status": "ok",
+            "incidents": [incident_summary(i) for i in page["incidents"]],
+            "next_offset": next_offset,
+        }
+
+    def get_incident_context(self, incident: Incident) -> dict[str, object]:
+        """Start an investigation using a PagerDuty incident ID or number (e.g. #4521).
+        Return current ownership, acknowledgements, a link, and up to five recent alerts and notes.
+        A partial result identifies sections that could not be read.
+        """
+        detail = self.api.get(f"/incidents/{incident.removeprefix('#')}")["incident"]
+        result = incident_summary(detail)
+        path = f"/incidents/{result['id']}"
+        errors = {}
+        try:
+            page = self.api.get(f"{path}/alerts", sort_by="created_at:desc", limit=CONTEXT_ITEMS)
+            more = page_end(page, "alerts", 0) is not None
+            alerts = [
+                {
+                    "id": a["id"],
+                    "summary": a["summary"][:500],
+                    "summary_truncated": len(a["summary"]) > 500,
+                    "status": a.get("status"),
+                    "severity": a.get("severity"),
+                    "created_at": a.get("created_at"),
+                }
+                for a in page["alerts"]
+            ]
+            result["alerts"] = {"items": alerts, "more": more}
+        except PagerDutyError as exc:
+            result["alerts"] = None
+            errors["alerts"] = str(exc)
+        try:
+            notes = self.api.get(f"{path}/notes")["notes"]
+            latest = sorted(notes, key=lambda n: datetime.fromisoformat(n["created_at"]), reverse=True)[
+                :CONTEXT_ITEMS
+            ]
+            items = [
+                {
+                    "id": n["id"],
+                    "at": n["created_at"],
+                    "by": reference(n["user"]) if n.get("user") else None,
+                    "text": n["content"][:500],
+                    "text_truncated": len(n["content"]) > 500,
+                }
+                for n in latest
+            ]
+            result["notes"] = {"items": items, "more": len(notes) > CONTEXT_ITEMS}
+        except PagerDutyError as exc:
+            result["notes"] = None
+            errors["notes"] = str(exc)
+        return {"status": "partial" if errors else "ok", "incident": result, "section_errors": errors}
