@@ -2,7 +2,7 @@
 
 A Python MCP server for two questions a responder might ask during an outage. Who is on call for Payments? Which high-urgency incidents are open, and who has acknowledged them? A third tool opens an incident by number and brings back the first clues for investigation.
 
-See the [architecture guide and system diagrams](ARCHITECTURE.md) for the local runtime, a two-turn service lookup, and a proposed hosted deployment.
+See the [architecture guide and system diagrams](ARCHITECTURE.md) for the local runtime, overlapping PagerDuty reads, service confirmation, and the proposed hosted deployment.
 
 ## Run the demo
 
@@ -63,7 +63,7 @@ Other MCP clients can launch the absolute path to `.venv/bin/python`, pass the a
 
 **Failures and limits.** Each PagerDuty GET gets at most one retry for a connection or read error or timeout, or HTTP 408, 429, 502, 503 or 504. A second failure uses up that allowance even if its cause changes. The server returns authentication, permission, input and generic 500 errors immediately. Failed required reads become tool errors. Failed optional reads leave the relevant contacts, alerts or notes marked unavailable.
 
-The server honors waits of up to one second. A longer wait returns guidance to the caller. An unreadable `Retry-After` uses the one retry immediately. HTTP timeouts apply per network operation, so a call that reads several responders' contacts can take longer than five seconds. Offset paging reads the live incident list, which can change between calls. [Retry policy and request costs](ARCHITECTURE.md) · [Retry tests](tests/test_retries.py)
+The server honors waits of up to one second. A longer wait returns guidance to the caller. An unreadable `Retry-After` on a retryable status uses the one retry immediately. Once that GET completes, a new request can try again. HTTP timeouts apply per network operation, so a call that reads several responders' contacts can take longer than five seconds. Offset paging reads the live incident list, which can change between calls. [Retry policy and request costs](ARCHITECTURE.md) · [Retry tests](tests/test_retries.py)
 
 ## Design decisions
 
@@ -71,7 +71,7 @@ Overlapping identical reads share one PagerDuty request within a server process.
 
 ### How should the agent select a service?
 
-**Keep name-or-ID input for the take-home.** The brief starts with “Who’s on call for Payments?” A person usually has the service name at hand. One MCP call can resolve that name and fetch coverage. PagerDuty still receives a service lookup. The response includes the service ID so a follow-up question can refer to the same service.
+**Keep name-or-ID input for the take-home.** The brief starts with “Who’s on call for Payments?” A person usually has the service name at hand. One MCP call can resolve that name and fetch coverage. PagerDuty still receives a service lookup. A successful on-call lookup returns the resolved service and ID. In an incident list, each row identifies its service. An empty list has no service field, so the client carries the selected ID forward after confirmation.
 
 Both service-aware tools share the same resolver. A valid ID or a unique exact name (ignoring case and surrounding whitespace) resolves in one MCP call. Zero matches return `not_found`. Multiple matches or an incomplete result page return `ambiguous` with up to ten candidates and their IDs. Ask the user to choose even when one of several candidates matches exactly. [PagerDuty service search](https://docs.pagerduty.com/developer/api/reference/rest/services/list-services)
 
@@ -91,7 +91,7 @@ Revisit this choice if a downstream workflow **requires verified name parts**. R
 
 ## Code and tests
 
-Start with [server.py](server.py) for MCP registration, [tools.py](tools.py) for the three workflows, and [pagerduty.py](pagerduty.py) for HTTP requests and rate limits. [The tests](tests/test_tools.py) exercise PagerDuty query parameters and edge cases with a mock HTTP transport, then launch a subprocess to check the MCP schemas, successful calls, and tool errors on the wire.
+Start with [server.py](server.py) for MCP registration, [tools.py](tools.py) for the three workflows, and [pagerduty.py](pagerduty.py) for HTTP requests and rate limits. The suite covers query parameters, partial results, MCP calls over stdio, bounded retries, and sharing concurrent reads within one credential. [Tool contracts](tests/test_tools.py) · [Retries](tests/test_retries.py) · [Concurrent reads](tests/test_concurrent_reads.py)
 
 ## AI assistance
 

@@ -9,17 +9,17 @@ A responder can ask who is on call, which incidents are open, and what evidence 
 ```mermaid
 flowchart LR
     accTitle: Local MCP architecture
-    accDescr: A local client launches a Python MCP server over stdio. Its three tools share an HTTP client authenticated to PagerDuty with a process credential.
+    accDescr: The client exchanges tool calls and results over stdio with one server process. Its tools share in-progress PagerDuty GETs under the process credential.
     C["MCP client<br/>Claude Code or demo.py"]
-    subgraph S["Local Python server"]
+    subgraph S["One local server process"]
         M["MCP SDK<br/>server.py"]
         T["Investigation tools<br/>tools.py"]
-        H["PagerDuty client<br/>pagerduty.py"]
+        H["PagerDuty client<br/>Share in-flight GETs"]
         M --> T --> H
     end
     E["Process environment"]
     P["PagerDuty<br/>REST API"]
-    C <-->|stdio| M
+    C <-->|stdio calls and results| M
     E -.->|API token| H
     H <-->|HTTPS GET| P
 ```
@@ -45,6 +45,26 @@ For those HTTP statuses, `Retry-After` takes precedence and accepts seconds or a
 ## Concurrent clients, quota and freshness
 
 The HTTP client shares an in-progress GET when another caller asks for the same URL and query with the same process credential. Both callers receive the outcome of that read, including any retry. Each decodes its own result. Once the read completes, the next call goes to PagerDuty. Different filters, pagination offsets, or on-call timestamps produce separate reads. Each stdio process has its own credential, connection pool and set of in-progress requests. [HTTP client](pagerduty.py) · [Concurrency tests](tests/test_concurrent_reads.py)
+
+```mermaid
+sequenceDiagram
+    accTitle: Overlapping incident reads in one process
+    accDescr: Two overlapping calls share one incident-list GET and its rate-limit error. A later independent call sends a fresh GET.
+    participant A as Caller A
+    participant B as Caller B
+    participant H as PagerDuty client
+    participant P as PagerDuty API
+    A->>H: List open incidents
+    H->>P: GET /incidents
+    B->>H: Same query while A is waiting
+    P-->>H: 429, retry after 30 seconds
+    H-->>A: Rate-limit error and wait
+    H-->>B: Same error and wait
+    B->>H: Later call with the same query
+    H->>P: Fresh GET /incidents
+    P-->>H: Current incident list
+    H-->>B: Return current list
+```
 
 In a synthetic burst, 64 simultaneous requests for incident 4521 needed 192 GETs before sharing. With sharing they needed six in one server process and 24 across eight processes. The single process handled two groups of overlapping calls. With just one caller in each of eight processes, all 24 GETs still went upstream. These were warm MCP sessions, three runs per arrangement, with 50 ms added to each synthetic GET. The counts show quota savings for repeated work in the same process. Production latency and the frequency of duplicate reads would need separate measurement.
 
@@ -87,13 +107,15 @@ This is the synthetic account’s result. The first tool call ends after service
 ```mermaid
 flowchart LR
     accTitle: Proposed multi-customer deployment
-    accDescr: A hosted MCP endpoint authenticates each caller. The service authorizes tool access and uses a separate PagerDuty credential for the verified tenant.
+    accDescr: The proposed service verifies each caller and authorizes each read. Workers use a tenant credential and coordinate attempts and cooldowns across the workers sharing an upstream quota.
     C["Customer<br/>MCP client"]
     subgraph H["Hosted MCP service · proposed"]
         A["Authenticate caller<br/>and identify tenant"]
         Z["Authorize resource<br/>and requested fields"]
-        T["Run tool with<br/>tenant budget"]
+        T["Run authorized<br/>tool reads"]
         A --> Z --> T
+        Q["Shared quota budget<br/>and cooldown"]
+        T <-->|Each GET attempt| Q
     end
     V["Credential store"]
     P["Tenant's<br/>PagerDuty account"]
@@ -102,6 +124,6 @@ flowchart LR
     T <-->|HTTPS GET| P
 ```
 
-The first deployment change is the trust boundary. Validate an access token issued for the hosted MCP service and derive the tenant and principal from trusted identity data. On every call, enforce the caller’s rights to the service or incident and to sensitive fields such as phone numbers and note text. Select the upstream PagerDuty credential using that verified identity. Keep retrieved note and alert content within the same tenant’s authorized model session. Apply a whole-call deadline and per-tenant request budgets. Record tool, tenant, latency, rate limits and partial outcomes while excluding credentials, contact values and note bodies from telemetry. [MCP authorization](https://modelcontextprotocol.io/specification/latest/basic/authorization) · [PagerDuty authentication](https://docs.pagerduty.com/developer/authentication)
+The first deployment change is the trust boundary. Validate an access token issued for the hosted MCP service and derive the tenant and principal from trusted identity data. On every call, enforce the caller’s rights to the service or incident and to sensitive fields such as phone numbers and note text. Select the upstream PagerDuty credential using that verified identity. Keep retrieved note and alert content within the same tenant’s authorized model session. Apply a whole-call deadline and per-tenant request budgets. Workers that consume the same upstream quota would reserve each GET attempt, including retries, against a shared budget and honor its cooldown. Record tool, tenant, latency, rate limits and partial outcomes while excluding credentials, contact values and note bodies from telemetry. [MCP authorization](https://modelcontextprotocol.io/specification/latest/basic/authorization) · [PagerDuty authentication](https://docs.pagerduty.com/developer/authentication)
 
 **If a write tool is added.** Today, repeating a lookup consumes quota and can return fresher data while leaving PagerDuty state intact. Adding an incident note changes that property. Authorize the write and confirm its target and text. Persist a tenant-scoped operation key bound to the incident and payload before dispatch. A repeated key with the same payload should return the recorded result. A different payload should be rejected. The note endpoint has no documented idempotency-key parameter. If the response is lost, compare upstream notes with the recorded operation. Matching note text alone can be ambiguous. Keep the outcome unknown for review when the evidence cannot establish whether the write succeeded. [Create an incident note](https://docs.pagerduty.com/developer/api/reference/rest/incidents/create-incident-note) · [HTTP idempotency](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2)
