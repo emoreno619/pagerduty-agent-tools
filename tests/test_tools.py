@@ -266,6 +266,40 @@ def test_malformed_optional_data_preserves_core_results(tools_for):
     assert coverage["status"] == "partial" and coverage["responders"][0]["contacts"] is None
 
 
+@pytest.mark.parametrize("value", [{}, "", None, []], ids=["object", "string", "null", "empty-list"])
+def test_contact_collection_distinguishes_unavailable_from_empty(tools_for, value):
+    def respond(req):
+        if req.url.path.endswith("/contact_methods"):
+            return ok({"contact_methods": value})
+
+    result = tools_for(respond).who_is_on_call("Payments")
+    (responder,) = result["responders"]
+    assert responder["id"] == PRIMARY["id"] and result["coverage"] == "covered"
+    if value == []:
+        assert result["status"] == "ok" and "contacts_error" not in responder
+        assert responder["contacts"] == {"email": [], "phone": [], "sms": []}
+    else:
+        assert result["status"] == "partial" and responder["contacts"] is None
+        assert "malformed contact" in responder["contacts_error"]
+
+
+@pytest.mark.parametrize("value", [{}, "", None, []], ids=["object", "string", "null", "empty-list"])
+def test_notes_collection_distinguishes_unavailable_from_empty(tools_for, value):
+    def respond(req):
+        if req.url.path.endswith("/notes"):
+            return ok({"notes": value})
+
+    result = tools_for(respond).get_incident_context(4521)
+    incident = result["incident"]
+    assert incident["id"] == OPEN["id"] and incident["alerts"]["items"]
+    if value == []:
+        assert result["status"] == "ok" and result["section_errors"] == {}
+        assert incident["notes"] == {"items": [], "more": False}
+    else:
+        assert result["status"] == "partial" and incident["notes"] is None
+        assert "malformed note" in result["section_errors"]["notes"]
+
+
 def test_id_shaped_service_name_still_resolves_after_bad_id(tools_for):
     def respond(req):
         if req.url.path == "/services/PAYMENTS":

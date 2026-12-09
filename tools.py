@@ -46,6 +46,8 @@ def incident_summary(incident: dict) -> dict:
 
 
 def contacts(methods: list[dict]) -> dict:
+    if not isinstance(methods, list):
+        raise TypeError("Expected a list of contact methods.")
     result = {"email": [], "phone": [], "sms": []}
     for method in methods:
         kind = method["type"].removesuffix("_contact_method")
@@ -232,6 +234,8 @@ class Investigation:
             errors["alerts"] = section_error("alert", exc)
         try:
             notes = self.api.get(f"{path}/notes")["notes"]
+            if not isinstance(notes, list):
+                raise TypeError("Expected a list of incident notes.")
             latest = sorted(notes, key=lambda n: datetime.fromisoformat(n["created_at"]), reverse=True)[
                 :CONTEXT_ITEMS
             ]
