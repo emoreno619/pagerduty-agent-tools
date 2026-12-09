@@ -2,6 +2,8 @@
 
 A Python MCP server for two questions a responder might ask during an outage. Who is on call for Payments? Which high-urgency incidents are open, and who has acknowledged them? A third tool opens an incident by number and brings back the first clues for investigation.
 
+See the [architecture guide and system diagrams](ARCHITECTURE.md) for the local runtime, a two-turn service lookup, and a proposed hosted deployment.
+
 ## Run the demo
 
 From the repository root, with [uv](https://docs.astral.sh/uv/) and Python 3.11 or newer:

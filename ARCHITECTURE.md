@@ -1,0 +1,87 @@
+# PagerDuty agent tools architecture
+
+A responder can ask who is on call, which incidents are open, and what evidence is available for one incident. The MCP client manages the conversation. A local Python process translates each tool call into PagerDuty reads and returns structured results. PagerDuty owns the incident and scheduling data.
+
+[Open the offline diagram sheet](docs/architecture-diagrams.html) in a browser from a local checkout for screen sharing. The same diagrams render inline on GitHub.
+
+## Local system
+
+```mermaid
+flowchart LR
+    accTitle: Local MCP architecture
+    accDescr: A local client launches a Python MCP server over stdio. Its three tools share an HTTP client authenticated to PagerDuty with a process credential.
+    C["MCP client<br/>Claude Code or demo.py"]
+    subgraph S["Local Python server"]
+        M["MCP SDK<br/>server.py"]
+        T["Investigation tools<br/>tools.py"]
+        H["PagerDuty client<br/>pagerduty.py"]
+        M --> T --> H
+    end
+    E["Process environment"]
+    P["PagerDuty<br/>REST API"]
+    C <-->|stdio| M
+    E -.->|API token| H
+    H <-->|HTTPS GET| P
+```
+
+The client launches the server, discovers its three tool schemas, and calls them over stdin and stdout. The server builds one HTTP client with the token from `PAGERDUTY_API_TOKEN`. Anyone who can invoke that process can exercise the reads the token permits. Provision a read-only token in PagerDuty. Tool results flow back to the client. Incident titles, alert summaries and notes can contain text supplied by other users. The server labels that text as evidence in its instructions, and the client decides how to present it to the model. The MCP `readOnlyHint` describes the tools to the client. The HTTP wrapper issues GETs, and PagerDuty enforces the credential’s permissions. [Server entry point](server.py) · [HTTP client](pagerduty.py) · [PagerDuty API keys](https://docs.pagerduty.com/account-admin/api-access-keys)
+
+| Tool | Upstream reads on the successful path | What the responder can conclude |
+| --- | --- | --- |
+| `who_is_on_call` | Resolve service → query on-calls for its escalation policy → fetch contact methods for each distinct first-level responder on the page. | A page scans up to 100 on-call rows and fetches contacts for up to ten people. Continue with the same service ID and `as_of` instant. A denied contact read leaves the responder visible with contacts marked unavailable. |
+| `list_open_incidents` | Optionally resolve service → query incidents with status, urgency and service filters applied upstream. | Triggered and acknowledged incidents of any age qualify. Assignees and current acknowledgers are separate fields. The live list can shift between offset pages. |
+| `get_incident_context` | Resolve an incident ID or number → fetch alerts → fetch notes using the canonical incident ID. | The incident is required. A failed optional section is marked unavailable. The result can still include five recent alerts or notes from the other section. |
+
+The server keeps its HTTP connection pool in memory. The caller carries the service ID, filters and continuation fields between calls, so a new server process can continue a read against PagerDuty. The fixed on-call timestamp pins the question to the same instant. It does not freeze later corrections to a schedule.
+
+A service-scoped incident question with a known ID normally costs two upstream GETs. A coverage question with three primary responders costs five GETs across the service, on-call and contact endpoints. A timeout applies to each HTTP request. On a 429, the wrapper retries once if the indicated wait is at most one second. It defaults to one second when both rate-limit headers are absent. Longer waits return retry guidance. A timeout, connection failure, 401 or 403 on a required read returns a tool error immediately. [Tool implementations](tools.py) · [Contract and failure tests](tests/test_tools.py)
+
+## A partial service name takes two turns
+
+```mermaid
+sequenceDiagram
+    accTitle: Confirming a service before listing incidents
+    accDescr: The first call searches for Paym and returns a candidate. After the responder confirms Payments, the client retries with the service ID and the original low urgency filter.
+    participant U as Responder
+    participant C as MCP client
+    participant S as Tool server
+    participant P as PagerDuty
+    U->>C: Any low-urgency incidents on Paym?
+    C->>S: List open incidents for Paym, urgency low
+    S->>P: Search services for Paym
+    P-->>S: Payments, ID PSERV01
+    S-->>C: confirmation_required and candidate
+    C-->>U: Did you mean Payments?
+    U->>C: Yes
+    C->>S: Retry with PSERV01, urgency low
+    S->>P: Resolve PSERV01, then list its open low-urgency incidents
+    P-->>S: Empty page, no more results
+    S-->>C: ok, empty incident list
+    C-->>U: No open low-urgency incidents on Payments
+```
+
+This is the synthetic account’s result. The first tool call ends after service search. The client owns the question and waits for the next user message. A subsequent ID lookup trusts the client’s selection. A unique exact name takes the one-call path. Multiple candidates require a choice even when one name matches exactly. The offline server uses the production tool implementations with an in-memory HTTP fixture. [Service-selection contract](README.md#how-should-the-agent-select-a-service) · [Fixture](examples/fixture_server.py)
+
+## Proposed hosted deployment
+
+```mermaid
+flowchart LR
+    accTitle: Proposed multi-customer deployment
+    accDescr: A hosted MCP endpoint authenticates each caller. The service authorizes tool access and uses a separate PagerDuty credential for the verified tenant.
+    C["Customer<br/>MCP client"]
+    subgraph H["Hosted MCP service · proposed"]
+        A["Authenticate caller<br/>and identify tenant"]
+        Z["Authorize resource<br/>and requested fields"]
+        T["Run tool with<br/>tenant budget"]
+        A --> Z --> T
+    end
+    V["Credential store"]
+    P["Tenant's<br/>PagerDuty account"]
+    C -->|HTTPS + access token| A
+    V -.->|Scoped credential| T
+    T <-->|HTTPS GET| P
+```
+
+The first deployment change is the trust boundary. Validate an access token issued for the hosted MCP service and derive the tenant and principal from trusted identity data. On every call, enforce the caller’s rights to the service or incident and to sensitive fields such as phone numbers and note text. Select the upstream PagerDuty credential using that verified identity. Keep retrieved note and alert content within the same tenant’s authorized model session. Apply a whole-call deadline and per-tenant request budgets. Record tool, tenant, latency, rate limits and partial outcomes while excluding credentials, contact values and note bodies from telemetry. [MCP authorization](https://modelcontextprotocol.io/specification/latest/basic/authorization) · [PagerDuty authentication](https://docs.pagerduty.com/developer/authentication)
+
+**If a write tool is added.** Today, repeating a lookup consumes quota and can return fresher data while leaving PagerDuty state intact. Adding an incident note changes that property. Authorize the write and confirm its target and text. Persist a tenant-scoped operation key bound to the incident and payload before dispatch. A repeated key with the same payload should return the recorded result. A different payload should be rejected. The note endpoint has no documented idempotency-key parameter. If the response is lost, compare upstream notes with the recorded operation. Matching note text alone can be ambiguous. Keep the outcome unknown for review when the evidence cannot establish whether the write succeeded. [Create an incident note](https://docs.pagerduty.com/developer/api/reference/rest/incidents/create-incident-note) · [HTTP idempotency](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2)
