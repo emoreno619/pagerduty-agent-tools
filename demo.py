@@ -41,7 +41,7 @@ async def demo(live: bool, service: str):
         await call("who_is_on_call", service=service)
         page = await call("list_open_incidents", urgency="high", limit=5)
         if page["incidents"]:
-            await call("get_incident_context", incident=str(page["incidents"][0]["number"]))
+            await call("get_incident_context", incident=page["incidents"][0]["number"])
 
 
 if __name__ == "__main__":

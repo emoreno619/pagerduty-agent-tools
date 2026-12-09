@@ -179,6 +179,55 @@ def test_unreadable_or_non_progressing_pages_are_tool_failures(tools_for):
         tools_for(lambda _: ok({"incidents": [], "more": True})).list_open_incidents()
 
 
+def test_large_policy_continues_at_first_unread_primary(tools_for):
+    users = [{"id": f"PUSER{i:02}", "summary": f"User {i}"} for i in range(11)]
+    rows = [{"escalation_level": 1, "user": user} for user in users[:10]]
+    rows += [
+        {"escalation_level": 2, "user": BACKUP},
+        rows[0],
+        {"escalation_level": 1, "user": users[10]},
+    ]
+    contacts_read = []
+
+    def respond(req):
+        if req.url.path == "/oncalls":
+            assert req.url.params["limit"] == "100"
+            return ok({"oncalls": rows[int(req.url.params["offset"]) :], "more": False})
+        if req.url.path.endswith("/contact_methods"):
+            contacts_read.append(req.url.path)
+            return ok({"contact_methods": []})
+
+    ops = tools_for(respond)
+    first = ops.who_is_on_call("PSERV01")
+    assert len(contacts_read) == 10 and first["next_offset"] == 12
+    second = ops.who_is_on_call("PSERV01", first["next_offset"], datetime.fromisoformat(first["as_of"]))
+    assert second["next_offset"] is None and len(contacts_read) == 11
+    assert second["responders"][0]["id"] == users[10]["id"]
+
+
+def test_malformed_optional_data_preserves_core_results(tools_for):
+    def respond(req):
+        if req.url.path.endswith("/notes"):
+            return ok({"notes": [{"created_at": "invalid"}]})
+        if req.url.path.endswith("/contact_methods"):
+            return ok({"contact_methods": [{"type": "email_contact_method"}]})
+
+    ops = tools_for(respond)
+    detail = ops.get_incident_context("4521")
+    assert detail["incident"]["alerts"]["items"] and detail["incident"]["notes"] is None
+    assert detail["status"] == "partial" and "malformed" in detail["section_errors"]["notes"]
+    coverage = ops.who_is_on_call("Payments")
+    assert coverage["status"] == "partial" and coverage["responders"][0]["contacts"] is None
+
+
+def test_id_shaped_service_name_still_resolves_after_bad_id(tools_for):
+    def respond(req):
+        if req.url.path == "/services/PAYMENTS":
+            return httpx.Response(400)
+
+    assert tools_for(respond).who_is_on_call("PAYMENTS")["service"]["id"] == PAYMENTS["id"]
+
+
 def test_stdio_contract():
     async def check():
         async with stdio_client(server_params(False)) as (rd, wr), ClientSession(rd, wr) as client:
@@ -195,7 +244,7 @@ def test_stdio_contract():
             page = await client.call_tool("list_open_incidents", {"urgency": "high"})
             assert not page.is_error
             number = page.structured_content["incidents"][0]["number"]
-            detail = await client.call_tool("get_incident_context", {"incident": str(number)})
+            detail = await client.call_tool("get_incident_context", {"incident": number})
             assert not detail.is_error and detail.structured_content["incident"]["alerts"]["items"]
             for name, args in [
                 ("list_open_incidents", {"limit": 0}),

@@ -11,12 +11,21 @@ from pagerduty import PagerDuty, PagerDutyError, page_end
 Service = Annotated[str, Field(min_length=1, max_length=255)]
 Offset = Annotated[int, Field(ge=0, le=10000)]
 PageSize = Annotated[int, Field(ge=1, le=100)]
-Incident = Annotated[str, Field(pattern=r"^#?[A-Za-z0-9]+$", max_length=80)]
+Incident = (
+    Annotated[str, Field(pattern=r"^(?:[A-Za-z0-9]+|#[0-9]+)$", max_length=80)]
+    | Annotated[int, Field(gt=0, strict=True)]
+)
 CONTEXT_ITEMS = 5
 
 
 def reference(item: dict) -> dict:
     return {"id": item["id"], "name": item.get("name") or item.get("summary")}
+
+
+def section_error(section: str, exc: Exception) -> str:
+    if isinstance(exc, PagerDutyError):
+        return str(exc)
+    return f"PagerDuty returned incomplete or malformed {section} data."
 
 
 def incident_summary(incident: dict) -> dict:
@@ -61,7 +70,7 @@ class Investigation:
             try:
                 return self.api.get(f"/services/{term}")["service"], None
             except PagerDutyError as exc:
-                if exc.status != 404:
+                if exc.status not in (400, 404):
                     raise
         page = self.api.get("/services", query=term, limit=10)
         more = page_end(page, "services", 0) is not None
@@ -104,13 +113,19 @@ class Investigation:
                 "since": now,
                 "until": now,
                 "offset": offset,
-                "limit": 10,
+                "limit": 100,
             },
         )
         next_offset = page_end(page, "oncalls", offset)
-        primary = {
-            row["user"]["id"]: row["user"] for row in page["oncalls"] if row["escalation_level"] == 1
-        }
+        primary = {}
+        for index, row in enumerate(page["oncalls"]):
+            if row["escalation_level"] != 1:
+                continue
+            user = row["user"]
+            if len(primary) == 10 and user["id"] not in primary:
+                next_offset = offset + index
+                break
+            primary[user["id"]] = user
         people = []
         for user_id, user in primary.items():
             display = user.get("name") or user["summary"]
@@ -126,8 +141,8 @@ class Investigation:
                 person["contacts"] = contacts(
                     self.api.get(f"/users/{user_id}/contact_methods")["contact_methods"]
                 )
-            except PagerDutyError as exc:
-                person.update(contacts=None, contacts_error=str(exc))
+            except (PagerDutyError, KeyError, TypeError) as exc:
+                person.update(contacts=None, contacts_error=section_error("contact", exc))
             people.append(person)
         coverage = "covered" if people else "none_on_this_page"
         if not people and offset == 0 and next_offset is None:
@@ -180,7 +195,7 @@ class Investigation:
         Return current ownership, acknowledgements, a link, and up to five recent alerts and notes.
         A partial result identifies sections that could not be read.
         """
-        detail = self.api.get(f"/incidents/{incident.removeprefix('#')}")["incident"]
+        detail = self.api.get(f"/incidents/{str(incident).removeprefix('#')}")["incident"]
         result = incident_summary(detail)
         path = f"/incidents/{result['id']}"
         errors = {}
@@ -199,9 +214,9 @@ class Investigation:
                 for a in page["alerts"]
             ]
             result["alerts"] = {"items": alerts, "more": more}
-        except PagerDutyError as exc:
+        except (PagerDutyError, KeyError, TypeError) as exc:
             result["alerts"] = None
-            errors["alerts"] = str(exc)
+            errors["alerts"] = section_error("alert", exc)
         try:
             notes = self.api.get(f"{path}/notes")["notes"]
             latest = sorted(notes, key=lambda n: datetime.fromisoformat(n["created_at"]), reverse=True)[
@@ -218,7 +233,7 @@ class Investigation:
                 for n in latest
             ]
             result["notes"] = {"items": items, "more": len(notes) > CONTEXT_ITEMS}
-        except PagerDutyError as exc:
+        except (PagerDutyError, KeyError, TypeError, ValueError) as exc:
             result["notes"] = None
-            errors["notes"] = str(exc)
+            errors["notes"] = section_error("note", exc)
         return {"status": "partial" if errors else "ok", "incident": result, "section_errors": errors}
