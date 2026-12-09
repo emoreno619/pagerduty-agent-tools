@@ -42,6 +42,20 @@ Each upstream GET may make one extra attempt with the same URL and query. Connec
 
 For those HTTP statuses, `Retry-After` takes precedence and accepts seconds or an HTTP date. A malformed value gets one immediate retry. On a 429 without that header, the client uses PagerDuty’s relative `ratelimit-reset`, defaults to one second when both headers are absent, and returns “retry later” for an unreadable reset. Other transient failures default to 200 milliseconds. A valid delay above one second returns to the caller immediately with the wait. Authentication and permission errors require a credential change. A generic 500 gives no indication when the same query might succeed. Both cases, local connection-pool exhaustion and malformed response bodies surface on the first attempt. The take-home keeps per-operation timeouts. The hosted design below adds a whole-call deadline to bound the combined latency of sequential reads. [HTTP Retry-After](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3)
 
+## Concurrent clients, quota and freshness
+
+The HTTP client shares an in-progress GET when another caller asks for the same URL and query with the same process credential. Both callers receive the outcome of that read, including any retry. Each decodes its own result. Once the read completes, the next call goes to PagerDuty. Different filters, pagination offsets, or on-call timestamps produce separate reads. Each stdio process has its own credential, connection pool and set of in-progress requests. [HTTP client](pagerduty.py) · [Concurrency tests](tests/test_concurrent_reads.py)
+
+In a synthetic burst, 64 simultaneous requests for incident 4521 needed 192 GETs before sharing. With sharing they needed six in one server process and 24 across eight processes. The single process handled two groups of overlapping calls. With just one caller in each of eight processes, all 24 GETs still went upstream. These were warm MCP sessions, three runs per arrangement, with 50 ms added to each synthetic GET. The counts show quota savings for repeated work in the same process. Production latency and the frequency of duplicate reads would need separate measurement.
+
+In a separate run, the synthetic upstream allowed 12 GETs across eight processes and returned 429 with a 30-second wait for the rest. All eight callers received the core incident and explicit section errors. All 24 GETs were attempted. This is the failure case a cross-client budget would need to address.
+
+| Decision | Tradeoff and when to revisit |
+| --- | --- |
+| Read completed answers fresh | A new incident can appear immediately after an empty list, an override can change who is on call, and a caller can lose access to contacts. Consider a short-lived cache for service metadata only if repeated reads materially consume quota, callers agree on acceptable staleness, and the cache accounts for changes in permissions. Service-name searches must still detect newly ambiguous matches. |
+| Let a new read proceed after a 429 | The active GET honors its retry policy. A later independent request can try again. This can spend another request during the reset window. A cooldown stored in one process would leave other clients unaware, and an operation-specific limit could unnecessarily suppress healthy reads if applied to the whole account. |
+| Coordinate budgets at a shared deployment boundary | Before hosting multiple clients on one quota, identify which workers, credentials and operations share it. Meter upstream attempts, including retries. Let those workers share admission decisions and the reset time, and apply caller authorization before sharing data. Track GETs per tool call, quota remaining, 429s and partial responses by operation. Recurring throttling across independent clients would also justify moving coordination into a shared service. [PagerDuty rate-limit scopes and headers](https://docs.pagerduty.com/developer/rest-api-rate-limits) |
+
 ## A partial service name takes two turns
 
 ```mermaid

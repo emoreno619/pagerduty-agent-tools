@@ -2,7 +2,9 @@
 
 import math
 import time
+from concurrent.futures import Future
 from email.utils import parsedate_to_datetime
+from threading import Lock
 
 import httpx
 
@@ -55,10 +57,12 @@ def retry_delay(response: httpx.Response) -> float | None:
 class PagerDuty:
     def __init__(self, client: httpx.Client):
         self.client = client
+        self._lock = Lock()
+        self._in_flight: dict[httpx.URL, Future[httpx.Response]] = {}
 
-    def _get_response(self, path: str, params: dict) -> httpx.Response:
+    def _get_response(self, request: httpx.Request) -> httpx.Response:
         try:
-            response = self.client.get(path, params=params)
+            response = self.client.send(request)
         except RETRYABLE_NETWORK_ERRORS:
             delay = TRANSIENT_DELAY
         else:
@@ -72,11 +76,32 @@ class PagerDuty:
 
         if delay:
             time.sleep(delay)
-        return self.client.get(path, params=params)
+        return self.client.send(request)
+
+    def _shared_get(self, request: httpx.Request) -> httpx.Response:
+        # Each instance owns one credential. The URL includes every encoded query parameter.
+        key = request.url
+        with self._lock:
+            pending = self._in_flight.get(key)
+            if pending is None:
+                self._in_flight[key] = Future()
+        if pending is not None:
+            return pending.result()
+
+        try:
+            response = self._get_response(request)
+        except BaseException as exc:
+            # Release waiters even if the worker is interrupted.
+            with self._lock:
+                self._in_flight.pop(key).set_exception(exc)
+            raise
+        with self._lock:
+            self._in_flight.pop(key).set_result(response)
+        return response
 
     def get(self, path: str, **params) -> dict:
         try:
-            response = self._get_response(path, params)
+            response = self._shared_get(self.client.build_request("GET", path, params=params))
         except httpx.RequestError:
             raise PagerDutyError("PagerDuty could not be reached. Try again later.") from None
 

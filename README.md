@@ -67,6 +67,8 @@ The server honors waits of up to one second. A longer wait returns guidance to t
 
 ## Design decisions
 
+Overlapping identical reads share one PagerDuty request within a server process. Every subsequent lookup after completion reads fresh data. The [concurrency and caching decision](ARCHITECTURE.md#concurrent-clients-quota-and-freshness) includes the measured request counts and when a shared quota budget becomes necessary. Run `uv run --frozen python -m pytest -q tests/test_concurrent_reads.py` to exercise overlapping calls, independent filters and credentials, and fresh reads after a failure.
+
 ### How should the agent select a service?
 
 **Keep name-or-ID input for the take-home.** The brief starts with “Who’s on call for Payments?” A person usually has the service name at hand. One MCP call can resolve that name and fetch coverage. PagerDuty still receives a service lookup. The response includes the service ID so a follow-up question can refer to the same service.
