@@ -38,7 +38,10 @@ async def demo(live: bool, service: str):
             print(name, json.dumps(result.structured_content, indent=2))
             return result.structured_content
 
-        await call("who_is_on_call", service=service)
+        coverage = await call("who_is_on_call", service=service)
+        if coverage["status"] in ("confirmation_required", "ambiguous"):
+            print("Choose a service from the candidates above, then rerun with --service <ID>.")
+            return
         page = await call("list_open_incidents", urgency="high", limit=5)
         if page["incidents"]:
             await call("get_incident_context", incident=page["incidents"][0]["number"])

@@ -20,7 +20,7 @@ To use the interview account, set `PAGERDUTY_API_TOKEN` in your shell using the 
 uv run --frozen python demo.py --live --service "Payments"
 ```
 
-Replace Payments with a service name or ID from that account. The live demo displays contact methods and incident text returned by PagerDuty. The sample dataset can change between runs.
+Replace Payments with a service name or ID from that account. If the demo asks you to confirm a match, rerun with the chosen service ID. The live demo displays contact methods and incident text returned by PagerDuty. The sample dataset can change between runs.
 
 ## Connect an LLM
 
@@ -65,11 +65,9 @@ Other MCP clients can launch the absolute path to `.venv/bin/python`, pass the a
 
 **Keep name-or-ID input for the take-home.** The brief starts with “Who’s on call for Payments?” A person usually has the service name at hand. One MCP call can resolve that name and fetch coverage. PagerDuty still receives a service lookup. The response includes the service ID so a follow-up question can refer to the same service.
 
-Both service-aware tools share the same resolver. An ID is looked up directly. A name search that finishes with one result selects it. Zero results return `not_found`. Multiple matches, or an incomplete result page, return up to ten candidates with IDs for the user to choose from. That choice is required even when one of several names matches exactly. [PagerDuty service search](https://docs.pagerduty.com/developer/api/reference/rest/services/list-services)
+Both service-aware tools share the same resolver. A valid ID or a unique exact name (ignoring case and surrounding whitespace) resolves in one MCP call. Zero matches return `not_found`. Multiple matches or an incomplete result page return `ambiguous` with up to ten candidates and their IDs. Ask the user to choose even when one of several candidates matches exactly. [PagerDuty service search](https://docs.pagerduty.com/developer/api/reference/rest/services/list-services)
 
-**A sole partial match.** In the offline fixture, `Paym` selects `Payments`. The on-call result echoes the service, but a filtered incident lookup with zero results returns only an empty list, status and continuation. If the only match for `Payments` were `Payments Sandbox`, an agent could report an all-clear for the wrong service.
-
-**Recommended refinement.** Ask for confirmation on a sole partial match. A valid ID or a single, case-insensitive exact name still works in one MCP call. Multiple candidates always require a choice. This adds a turn for abbreviations. Estimate **15–30 minutes** for the shared resolver, tool descriptions and exact/partial regression cases in both tools.
+**A sole partial match.** In the offline fixture, `Paym` returns `confirmation_required` with one candidate, `Payments` (`PSERV01`). The server stops after service search. The client asks “Did you mean Payments?” and waits for a new user message. After a yes, it retries the same tool with `service="PSERV01"` and the original filters. A direct ID lookup trusts the client to have obtained that selection. Reuse that ID for follow-ups about the same service. This adds one turn for an abbreviation and prevents an empty incident list for Payments Sandbox from being read as an all-clear for production.
 
 **Alternative for this read-only workflow.** Accept the sole partial match and return the resolved service name, ID and match type alongside every service-scoped result, including an empty incident list. This keeps abbreviations fast and lets the agent name the service it inspected. A caller can still overlook the qualifier. Estimate **20–40 minutes** to carry the match through both response envelopes and test the empty-result case.
 
@@ -89,4 +87,4 @@ Start with [server.py](server.py) for MCP registration, [tools.py](tools.py) for
 
 ## AI assistance
 
-Eduardo chose how to handle ambiguous service names and how to represent inferred names. Codex implemented the tools and tests. Claude Fable reviewed the design and implementation. The scripted and live-account checks use the same MCP entry points as an LLM client.
+Eduardo chose when to confirm service names and how to represent inferred names. Codex implemented the tools and tests. Claude Fable reviewed the design and implementation. The scripted and live-account checks use the same MCP entry points as an LLM client.

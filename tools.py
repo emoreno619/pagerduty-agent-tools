@@ -75,20 +75,30 @@ class Investigation:
         page = self.api.get("/services", query=term, limit=10)
         more = page_end(page, "services", 0) is not None
         matches = page["services"]
-        if len(matches) == 1 and not more:
-            return matches[0], None
         if not matches:
             return None, {
                 "status": "not_found",
                 "query": term,
                 "message": "Check the service name or ID.",
             }
+        if len(matches) == 1 and not more:
+            if matches[0]["name"].strip().casefold() == term.casefold():
+                return matches[0], None
+            status = "confirmation_required"
+            message = (
+                "Show the candidate name, ask the user if that is the intended service, "
+                "and end this turn. Wait for an explicit answer in a new user message "
+                "before making another lookup. After confirmation, retry with its ID and the original filters."
+            )
+        else:
+            status = "ambiguous"
+            message = "Ask the user to choose an ID or narrow the service name."
         return None, {
-            "status": "ambiguous",
+            "status": status,
             "query": term,
             "candidates": [reference(s) for s in matches],
             "more_matches": more,
-            "message": "Ask the user to choose an ID or narrow the service name.",
+            "message": message,
         }
 
     def who_is_on_call(
@@ -96,7 +106,7 @@ class Investigation:
     ) -> dict[str, object]:
         """Find current first-level responders by service name or ID, with email, phone and SMS.
         For the first page omit as_of. Continue with the returned service ID, as_of and next_offset.
-        Ask the user to choose ambiguous matches. Read every page before declaring a coverage gap.
+        Confirm a partial name with the user and retry with the chosen ID. Read every page before declaring a gap.
         Contact methods may be unavailable even when the responder is known.
         """
         if offset and as_of is None:
@@ -166,6 +176,7 @@ class Investigation:
         offset: Offset = 0,
     ) -> dict[str, object]:
         """List triggered and acknowledged incidents of any age. Optionally filter by service name/ID and urgency.
+        Confirm a partial name with the user and retry with the chosen ID and original filters.
         Continue with next_offset and the same filters. Acknowledgements reflect the current incident state.
         """
         params = {

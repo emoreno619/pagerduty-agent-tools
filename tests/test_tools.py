@@ -46,10 +46,36 @@ def test_ambiguous_name_requires_a_choice_even_with_an_exact_match(tools_for):
 
 def test_unique_match_must_be_complete_and_missing_is_distinct(tools_for):
     ops = tools_for(lambda _: ok({"services": [PAYMENTS], "more": True}))
-    assert ops.who_is_on_call("Pay")["status"] == "ambiguous"
+    assert ops.who_is_on_call("Payments")["status"] == "ambiguous"
     ops = tools_for(lambda _: None)
     assert ops.list_open_incidents(service="Absent")["status"] == "not_found"
     assert ops.who_is_on_call("Payroll")["coverage"] == "no_first_level_coverage"
+
+
+@pytest.mark.parametrize(
+    ("tool", "filters"), [("who_is_on_call", {}), ("list_open_incidents", {"urgency": "low"})]
+)
+def test_partial_service_waits_for_confirmation_then_accepts_id(tools_for, tool, filters):
+    paths = []
+
+    def record(req):
+        paths.append(req.url.path)
+
+    call = getattr(tools_for(record), tool)
+    choice = call(service="Paym", **filters)
+    assert paths == ["/services"]
+    assert choice["status"] == "confirmation_required" and choice["query"] == "Paym"
+    assert choice["candidates"] == [{"id": "PSERV01", "name": "Payments"}]
+    assert choice["more_matches"] is False
+    service_id = choice["candidates"][0]["id"]
+    result = call(service=service_id, **filters)
+    assert result["status"] == "ok" and paths[1] == f"/services/{service_id}"
+    exact = call(service=" pAyMeNts ", **filters)
+    assert exact["status"] == "ok"
+    if tool == "who_is_on_call":
+        assert result["coverage"] == exact["coverage"] == "covered"
+    else:
+        assert result["incidents"] == exact["incidents"] == []
 
 
 def test_primary_only_deduplicated_with_honest_name_and_contact_fields(tools_for):
@@ -239,6 +265,14 @@ def test_stdio_contract():
                 "get_incident_context",
             }
             assert all(t.annotations.read_only_hint and t.output_schema for t in advertised)
+            request = {"service": "Paym", "urgency": "low"}
+            pending = await client.call_tool("list_open_incidents", request)
+            assert (
+                not pending.is_error and pending.structured_content["status"] == "confirmation_required"
+            )
+            service_id = pending.structured_content["candidates"][0]["id"]
+            confirmed = await client.call_tool("list_open_incidents", {**request, "service": service_id})
+            assert not confirmed.is_error and confirmed.structured_content["incidents"] == []
             on_call = await client.call_tool("who_is_on_call", {"service": "Payments"})
             assert not on_call.is_error and on_call.structured_content["coverage"] == "covered"
             page = await client.call_tool("list_open_incidents", {"urgency": "high"})
